@@ -1,0 +1,172 @@
+// ESP8266 - receiver + Twilio SMS sender
+// Reads lines from Serial. When a line starting with "ALERT;" is found,
+// it sends a POST to Twilio API with the message body containing coords & sensor values.
+
+#include <ESP8266WiFi.h>
+#include <ESP8266HTTPClient.h>
+#include <WiFiClientSecure.h>
+
+const char* ssid = "YOUR_WIFI_SSID";
+const char* password = "YOUR_WIFI_PASS";
+
+// Twilio settings - fill these
+const char* twilioAccountSID = "ACXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
+const char* twilioAuthToken  = "your_auth_token";
+const char* twilioFrom      = "+1XXXXXXXXXX"; // Twilio phone number (E.164)
+const char* twilioTo        = "+91YYYYYYYYYY"; // Destination phone number (E.164)
+
+unsigned long lastSent = 0;
+const unsigned long MIN_INTERVAL = 20UL * 1000UL; // do not spam Twilio; min 20s between messages
+
+void setup() {
+  Serial.begin(115200);
+  delay(10);
+  Serial.println();
+  Serial.println("ESP8266 Twilio listener starting...");
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting WiFi");
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println();
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("WiFi connected.");
+    Serial.print("IP: "); Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("WiFi not connected. Check credentials.");
+  }
+}
+
+String baseUrl() {
+  // Twilio Messages endpoint
+  String url = "https://api.twilio.com/2010-04-01/Accounts/";
+  url += twilioAccountSID;
+  url += "/Messages.json";
+  return url;
+}
+
+void sendTwilioSMS(const String &body) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi not connected; cannot send SMS.");
+    return;
+  }
+
+  unsigned long now = millis();
+  if (now - lastSent < MIN_INTERVAL) {
+    Serial.println("Skipping SMS: min interval not elapsed.");
+    return;
+  }
+
+  WiFiClientSecure client;
+  client.setInsecure(); // NOTE: insecure (skips certificate verification). For production, validate certs.
+
+  HTTPClient https;
+  String url = baseUrl();
+
+  if (https.begin(client, url)) {
+    // Basic Auth using account SID and auth token
+    https.setAuthorization(twilioAccountSID, twilioAuthToken);
+    https.addHeader("Content-Type", "application/x-www-form-urlencoded");
+
+    // Prepare body: To=...&From=...&Body=...
+    String payload = "To=" + urlencode(String(twilioTo)) +
+                     "&From=" + urlencode(String(twilioFrom)) +
+                     "&Body=" + urlencode(body);
+
+    Serial.println("Sending to Twilio: " + body);
+    int httpCode = https.POST(payload);
+    if (httpCode > 0) {
+      String resp = https.getString();
+      Serial.printf("Twilio HTTP code: %d\n", httpCode);
+      Serial.println("Response: " + resp);
+      if (httpCode == 201 || httpCode == 200) {
+        lastSent = now;
+        Serial.println("SMS sent!");
+      } else {
+        Serial.println("Twilio returned error.");
+      }
+    } else {
+      Serial.printf("HTTP POST failed, error: %s\n", https.errorToString(httpCode).c_str());
+    }
+    https.end();
+  } else {
+    Serial.println("Unable to connect to Twilio endpoint.");
+  }
+}
+
+// helper for url-encoding (very small)
+String urlencode(const String &str) {
+  String encoded = "";
+  char c;
+  char buf[4];
+  for (size_t i = 0; i < str.length(); i++) {
+    c = str[i];
+    if ( (c >= 'a' && c <= 'z') ||
+         (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') ||
+         c == '-' || c == '_' || c == '.' || c == '~') {
+      encoded += c;
+    } else if (c == ' ') {
+      encoded += '+';
+    } else {
+      sprintf(buf, "%%%02X", (uint8_t)c);
+      encoded += buf;
+    }
+  }
+  return encoded;
+}
+
+String readLineFromSerial() {
+  static String line = "";
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\n') {
+      String r = line;
+      line = "";
+      r.trim();
+      return r;
+    } else if (c == '\r') {
+      // ignore
+    } else {
+      line += c;
+      // prevent runaway
+      if (line.length() > 400) {
+        line = line.substring(line.length() - 400);
+      }
+    }
+  }
+  return "";
+}
+
+void loop() {
+  String s = readLineFromSerial();
+  if (s.length() == 0) {
+    delay(10);
+    return;
+  }
+  Serial.println("RX: " + s);
+
+  // Expecting: ALERT;lat,lon;soil;piezo;vib
+  if (s.startsWith("ALERT;")) {
+    // parse
+    // s = ALERT;lat,lon;soil;piezo;vib
+    int p1 = s.indexOf(';');       // after ALERT
+    int p2 = s.indexOf(';', p1+1);
+    if (p2 > p1) {
+      String coords = s.substring(p1+1, p2); // lat,lon
+      String rest = s.substring(p2+1);       // soil;piezo;vib
+      // create SMS body
+      String body = "Landslide alert!\nCoords: " + coords + "\nSensors: " + rest + "\nTime: ";
+      body += String((unsigned long) (millis() / 1000)) + "s since boot";
+      sendTwilioSMS(body);
+    } else {
+      Serial.println("Malformed ALERT message.");
+    }
+  } else {
+    // ignore or use for debug
+  }
+}
